@@ -45,6 +45,7 @@ const {
 } = require('../shared/hubProtocol');
 const { isAuthorized, readJsonBody, sendJson, sendText } = require('../shared/http');
 const { loadDotEnv, parseArgs, projectRoot, readJson, writeJsonAtomic } = require('../shared/config');
+const { createTranscriptStore } = require('../shared/transcriptSync');
 
 const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '::1']);
 const SHUTDOWN_DRAIN_TIMEOUT_MS = 5000;
@@ -89,6 +90,8 @@ function createHub({
   const fixedRangeUploads = createFixedRangeUploads();
   store.projectPages = Object.assign(Object.create(null), store.projectPages || {});
   const projectUploads = createProjectUploads();
+  const transcriptStore = createTranscriptStore(store.transcripts);
+  store.transcripts = transcriptStore.data;
   function getProjectPages(id) {
     const snapshot = store.projectPages[id];
     return projectSnapshotMatches(store.devices[id], snapshot) ? snapshot : undefined;
@@ -397,6 +400,7 @@ function createHub({
     delete store.devices[deviceId];
     delete store.fixedRanges[deviceId];
     delete store.projectPages[deviceId];
+    transcriptStore.removeDevice(deviceId);
     try { persist(); } catch (error) {
       if (previousPolicy) store.syncTitlePolicies[deviceId] = previousPolicy;
       else delete store.syncTitlePolicies[deviceId];
@@ -625,6 +629,37 @@ function createHub({
 
     if (req.method === 'GET' && url.pathname === '/api/sync/content') return sendJson(res, 200, getSyncContent());
 
+    if (url.pathname === '/api/sync/transcripts') {
+      if (req.method === 'GET') {
+        const deviceId = String(url.searchParams.get('deviceId') || '').trim();
+        const client = String(url.searchParams.get('client') || '').trim();
+        const sessionId = String(url.searchParams.get('sessionId') || '').trim();
+        if (!deviceId || !client || !sessionId) {
+          return sendJson(res, 400, { error: 'bad_request', message: 'deviceId, client, and sessionId are required' });
+        }
+        return sendJson(res, 200, { ok: true, ...transcriptStore.get(deviceId, client, sessionId) });
+      }
+      if (req.method === 'POST') {
+        try {
+          const payload = await readJsonBody(req);
+          const deviceId = String(payload?.deviceId || '').trim();
+          const transcripts = Array.isArray(payload?.transcripts) ? payload.transcripts : null;
+          if (!deviceId || !transcripts) {
+            return sendJson(res, 400, { error: 'bad_request', message: 'deviceId and transcripts array are required' });
+          }
+          const stored = transcriptStore.put(deviceId, transcripts);
+          if (stored > 0) queuePersist();
+          return sendJson(res, 200, { ok: true, deviceId, stored });
+        } catch (error) {
+          if (error.code === 'payload_too_large') {
+            res.shouldKeepAlive = false;
+            return sendJson(res, 413, { error: 'payload_too_large', message: error.message }, { connection: 'close' });
+          }
+          return sendJson(res, 400, { error: 'bad_request', message: error.message });
+        }
+      }
+    }
+
     const settingsMatch = url.pathname.match(/^\/api\/sync\/settings\/(modelAliases|customPricing|limitAccountPresentation)$/);
     if (settingsMatch && req.method === 'GET') return sendJson(res, 200, { ok: true, ...getSyncSettings(settingsMatch[1]) });
     const titlesMatch = url.pathname.match(/^\/api\/sync\/titles\/([^/]+)$/);
@@ -852,6 +887,8 @@ function createHub({
     getSubscriptions, setSubscriptions, getSyncContent, getSyncSettings, setSyncSettings, setSyncTitlePolicy,
     acceptProjectPage,
     getProjectPages,
+    getTranscript: transcriptStore.get,
+    putTranscripts: transcriptStore.put,
     acceptFixedRange, readFixedRange, restoreHistory: payload => ingestRecord(payload, { historyOnly: true })
   };
 }

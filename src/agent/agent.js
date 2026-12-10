@@ -34,6 +34,8 @@ const {
 } = require('../shared/usage/sessionUsageArchiveStore');
 const { projectDailySessionPeriods } = require('../shared/usage/usageTransform');
 const { createCursorUsageEventIndex } = require('../shared/providers/cursor/usageEvents');
+const { readSessionDetailForPlatform } = require('../shared/sessionDetailResolver');
+const { collectTranscriptsForSync, postTranscriptSync } = require('../shared/transcriptSync');
 
 loadDotEnv();
 const args = parseArgs(process.argv.slice(2));
@@ -63,6 +65,7 @@ const limitsRefreshMs = normalizeLimitsRefreshMs(args.limitsRefreshMs || process
 const limitsRefreshMode = normalizeLimitsRefreshMode(args.limitsRefreshMode || process.env.TOKEN_MONITOR_LIMITS_REFRESH_MODE);
 const historyEnabled = parseBoolean(args.history ?? args.historyEnabled ?? process.env.TOKEN_MONITOR_HISTORY_ENABLED, true);
 const syncSessionTitles = parseBoolean(args.syncSessionTitles ?? args['sync-session-titles'] ?? process.env.TOKEN_MONITOR_SYNC_SESSION_TITLES, false);
+const syncTranscripts = parseBoolean(args.syncTranscripts ?? args['sync-transcripts'] ?? process.env.TOKEN_MONITOR_SYNC_TRANSCRIPTS, false);
 const projectsEnabled = parseBoolean(args.projects ?? args.projectsEnabled ?? process.env.TOKEN_MONITOR_PROJECTS_ENABLED, true);
 const sessionUsageArchiveEnabled = parseBoolean(args.sessionArchive ?? args.sessionUsageArchiveEnabled ?? process.env.TOKEN_MONITOR_SESSION_USAGE_ARCHIVE_ENABLED, true);
 const wslScanEnabled = parseBoolean(args.wslScan ?? args.wslScanEnabled ?? process.env.TOKEN_MONITOR_WSL_SCAN, false);
@@ -164,6 +167,23 @@ function summaryWithSessionUsageArchive(summary, now = new Date()) {
 }
 
 const titleSyncNegotiator = createAgentTitleSync({ dataDir: path.dirname(pidFilePath()), fetchFn: fetch });
+let sentTranscriptSignatures = new Map();
+
+async function postTranscripts(summary) {
+  if (!syncTranscripts) return;
+  const authHeaders = secret ? { authorization: `Bearer ${secret}` } : {};
+  const { batch, nextSent } = await collectTranscriptsForSync(summary, {
+    previousSent: sentTranscriptSignatures,
+    readDetail: (detailArgs) => readSessionDetailForPlatform(detailArgs)
+  });
+  if (batch.length === 0) return;
+  await postTranscriptSync((url, options) => fetch(url, { ...options, redirect: 'error' }), hubUrl, {
+    headers: authHeaders,
+    deviceId: summary.deviceId || deviceId,
+    transcripts: batch
+  });
+  sentTranscriptSignatures = nextSent;
+}
 
 async function postUsage(summary) {
   const authHeaders = secret ? { authorization: `Bearer ${secret}` } : {};
@@ -190,6 +210,11 @@ async function postUsage(summary) {
 async function deliver(summary) {
   if (dryRun) { console.log(JSON.stringify(summary, null, 2)); return; }
   await postUsage(summary);
+  try {
+    await postTranscripts(summary);
+  } catch (error) {
+    console.warn(`[sync] transcript sync failed: ${error?.message || error}`);
+  }
   console.log(`[${new Date().toISOString()}] posted ${summary.deviceId}: today=${summary.today.totalTokens} month=${summary.month.totalTokens} allTime=${summary.allTime.totalTokens}`);
 }
 

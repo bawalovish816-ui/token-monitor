@@ -311,6 +311,7 @@ const { deviceHistoryRevision, historyPreview, historyRevision } = require('../s
 const { completeHistorySource, resolveCompleteHistory, resolveCompleteHistoryWithDevices } = require('./historySource');
 const { fixedPeriodHistoryMeta } = require('./fixedPeriodHistory');
 const { readSessionDetailForPlatform, runSessionDetailWorker } = require('../shared/sessionDetailResolver');
+const { collectTranscriptsForSync, postTranscriptSync, fetchRemoteTranscript } = require('../shared/transcriptSync');
 const { startDiscordRpc, stopDiscordRpc, updateDiscordRpc } = require('./discordRpc');
 const {
   commitMacWidgetSnapshot,
@@ -3458,7 +3459,35 @@ async function postToHub(summary) {
     settings.lastPostedDeviceId = summary.deviceId;
     saveSettings();
   }
+  if (settings?.syncTranscriptsEnabled === true || process.env.TOKEN_MONITOR_SYNC_TRANSCRIPTS === '1') {
+    void syncLocalTranscriptsToHub(summary, hubUrl, secret).catch((error) => {
+      console.log(`[sync] transcript sync failed: ${error?.message || error}`);
+    });
+  }
   return response.json();
+}
+
+let sentTranscriptSignatures = new Map();
+
+async function syncLocalTranscriptsToHub(summary, hubUrl, secret) {
+  if (!hubUrl || !summary?.deviceId) return;
+  const { batch, nextSent } = await collectTranscriptsForSync(summary, {
+    previousSent: sentTranscriptSignatures,
+    readDetail: (detailArgs) => readSessionDetailForPlatform({
+      ...detailArgs,
+      customScanPaths: detailArgs.client === 'codex' || detailArgs.client === 'antigravity'
+        ? { [detailArgs.client]: settings?.customScanPaths?.[detailArgs.client] } : undefined
+    }, {
+      lookupModelPricing, getPricingRevision: () => pricingFingerprint({ pricingPath: customPricingPath() })
+    })
+  });
+  if (batch.length === 0) return;
+  await postTranscriptSync((target, options) => fetchFromHub(target, { ...options, redirect: 'error', signal: AbortSignal.timeout(15_000) }), hubUrl, {
+    headers: secret ? { authorization: `Bearer ${secret}` } : {},
+    deviceId: summary.deviceId,
+    transcripts: batch
+  });
+  sentTranscriptSignatures = nextSent;
 }
 
 let syncContentRuntime = null;
@@ -9523,9 +9552,24 @@ app.whenReady().then(() => {
         modelAliases, { grouping: modelAliasGrouping })
     ]));
   });
-  ipcMain.handle('session:getDetail', (_event, args) => {
-    const { client, sessionId, period, sessionCost, reasonixSessionRef, snapshotSource } = args || {};
+  ipcMain.handle('session:getDetail', async (_event, args) => {
+    const { client, sessionId, period, sessionCost, reasonixSessionRef, snapshotSource, deviceId } = args || {};
     if (snapshotSource != null && snapshotSource !== hubModeGeneration) return null;
+    if (deviceId && deviceId !== settings?.deviceId) {
+      if (embeddedHub?.hub?.getTranscript) {
+        const stored = embeddedHub.hub.getTranscript(deviceId, client, sessionId);
+        return stored?.found ? stored.detail : { found: false };
+      }
+      const { url: hubUrl, secret } = effectiveHubConfig();
+      if (hubUrl) {
+        return fetchRemoteTranscript(
+          (target, options) => fetchFromHub(target, { ...options, redirect: 'error', signal: AbortSignal.timeout(15_000) }),
+          hubUrl,
+          { headers: secret ? { authorization: `Bearer ${secret}` } : {}, deviceId, client, sessionId }
+        );
+      }
+      return { found: false };
+    }
     return readSessionDetailForPlatform({
       client, sessionId, period, sessionCost, reasonixSessionRef,
       customScanPaths: client === 'codex' || client === 'antigravity'

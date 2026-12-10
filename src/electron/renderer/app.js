@@ -6020,9 +6020,7 @@ async function openSessionDetail({ client, sessionId, sessionCost, title, source
     remote: sourceDevice?.ambiguous === true || Boolean(sourceDevice?.deviceId && sourceDevice.deviceId !== state.settings?.deviceId),
     period: state.period, detailPeriod: sessionDetailPeriod(), detail: null, returnTo, titleFollowsSession: titleFollowsSession === true };
   state.openSession = request;
-  if (request.remote) {
-    // Transcript readers look at this machine. A matching local ID cannot
-    // establish the contents of a session attributed to another device.
+  if (sourceDevice?.ambiguous === true) {
     request.detail = { found: false };
     renderSessionDetail({ detail: request.detail });
     return;
@@ -6035,6 +6033,7 @@ async function openSessionDetail({ client, sessionId, sessionCost, title, source
   try {
     const detail = await window.tokenMonitor.getSessionDetail({
       client, sessionId, period: request.detailPeriod || request.period, sessionCost,
+      ...(sourceDevice?.deviceId ? { deviceId: sourceDevice.deviceId } : {}),
       ...(reasonixSessionRef ? { reasonixSessionRef } : {})
     });
     if (state.openSession === request) {
@@ -6086,7 +6085,7 @@ function sessionDetailLiveSignature() {
 // the controls being read while the new transcript snapshot is applied.
 async function refreshOpenSessionDetail() {
   const request = state.openSession;
-  if (request?.kind !== 'session' || request.remote || !request.detail || request.detailLiveBusy) return;
+  if (request?.kind !== 'session' || request.sourceDevice?.ambiguous === true || !request.detail || request.detailLiveBusy) return;
   if (visibleStatsSurface() !== 'main') return;
   const signature = sessionDetailLiveSignature();
   if (!signature || signature === request.liveSignature) return;
@@ -6096,7 +6095,8 @@ async function refreshOpenSessionDetail() {
   let readSucceeded = false;
   try {
     const detail = await window.tokenMonitor.getSessionDetail({
-      client: request.client, sessionId: request.sessionId, period: detailPeriod || request.period, sessionCost
+      client: request.client, sessionId: request.sessionId, period: detailPeriod || request.period, sessionCost,
+      ...(request.sourceDevice?.deviceId ? { deviceId: request.sourceDevice.deviceId } : {})
     });
     if (state.openSession !== request) return;
     // Readers resolve filesystem failures as payloads rather than rejecting.
